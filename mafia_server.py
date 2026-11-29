@@ -4,7 +4,7 @@
 MAFIA: Family Game Night
 Tagline: Trust No One. Question Everything.
 
-Version 1.3 — Solo Practice Edition
+Version 1.5 — Solo Practice Edition
 
 A complete, single-file Mafia party game server.
   * Python standard library ONLY (no pip installs, no paid hosting required)
@@ -39,22 +39,68 @@ from urllib.parse import urlparse, parse_qs
 
 APP_NAME = "MAFIA: Family Game Night"
 TAGLINE = "Trust No One. Question Everything."
-VERSION = "1.3"
+VERSION = "1.5"
 EDITION = "Solo Practice Edition"
 
 PORT = int(os.environ.get("PORT", "10000"))
 MIN_PLAYERS = 6
 MAX_PLAYERS = 10
 ROOM_IDLE_SECONDS = 2 * 60 * 60      # delete rooms with no connected humans for 2h
-DUSK_SECONDS = 7                     # pause between the day verdict and the next night
-INTRO_SECONDS = 8                    # pause after dealing roles before night 1
 
-# Phase timers in seconds: (night, day discussion, voting)
+# Phase timers in seconds: (night, day discussion, voting). "untimed" has no clock:
+# phases advance only when players have finished their actions (safety limit below).
 SPEEDS = {
+    "untimed": (None, None, None),
     "fast": (30, 60, 30),
     "normal": (45, 120, 45),
     "relaxed": (60, 180, 60),
 }
+UNTIMED_SAFETY_SECONDS = 15 * 60     # untimed phases still end eventually if a player vanishes
+MIN_NIGHT_SECONDS = 12               # let the night narration finish before dawn
+ACK_TIMED_SECONDS = 30               # timed paces: how long the "Continue" screens wait
+PRESENCE_GRACE_SECONDS = 60          # a player whose phone dozes off is not "absent" until this long
+
+OPENING_STORIES = [
+    "Welcome to Family Game Night. In the quiet town of Cedar Hollow, the harvest festival has just ended. "
+    "But not everyone came to celebrate. Two strangers arrived with the carnival, and they are not leaving.",
+    "Welcome to Family Game Night. The riverboat casino of Moss Landing lost its owner last week. "
+    "Tonight the whispers say it was no accident, and the Mafia have come to collect what they are owed.",
+    "Welcome to Family Game Night. Snow has cut the mountain village of Pinecrest off from the world. "
+    "Until the pass clears, the townsfolk are trapped together, and so is the family that wants them gone.",
+    "Welcome to Family Game Night. The lighthouse keeper of Gull Point was found at the bottom of the stairs. "
+    "The sheriff called it a fall. The town knows better. The Mafia are already among you.",
+    "Welcome to Family Game Night. Bellamy's Bakery has stood on Main Street for sixty years. "
+    "This morning its windows were smashed and a note was left: pay, or sleep lightly. The family has arrived.",
+    "Welcome to Family Game Night. The county fair brought ribbons, pies and two new faces nobody can place. "
+    "By the time the Ferris wheel stopped turning, the Mafia had already chosen their first target.",
+    "Welcome to Family Game Night. In Harbor Street everyone knows everyone, which makes the betrayal worse. "
+    "Someone at this table swore the oath of the family. Tonight they begin their work.",
+    "Welcome to Family Game Night. The old theater on Juniper Lane reopened with a sold-out show. "
+    "When the curtain fell, the ticket money was gone and the manager with it. The Mafia run this town now.",
+    "Welcome to Family Game Night. Grandma Rosa's recipe book was stolen from the church fundraiser, and with it the deed to the town square. "
+    "The Mafia want the land. The town wants justice. Only one side will get what it wants.",
+    "Welcome to Family Game Night. The last train left Willow Creek at sundown and it will not return until the Mafia are found. "
+    "Lock your doors, trust your instincts, and question everything.",
+]
+NIGHT_LINES = [
+    "Night %d falls over the town. The streets empty and the doors lock.",
+    "Night %d. Lamps go out one by one, and the town holds its breath.",
+    "Night %d settles in. Somewhere a dog barks, then goes quiet.",
+    "Night %d. Fog rolls in off the water and swallows the streetlights.",
+    "Night %d arrives. Curtains close, and the only sound is the clock in the square.",
+    "Night %d. The town pretends to sleep. Nobody really does.",
+]
+DAWN_LINES = [
+    "The sun rises on Day %d. The town awakens.",
+    "Day %d begins. The town gathers in the square to count heads.",
+    "Dawn breaks on Day %d. Doors creak open and neighbors glance at one another.",
+    "Day %d. The rooster crows, and the town stumbles out to learn the news.",
+]
+QUIET_LINES = [
+    "The night passed quietly. Nobody died.",
+    "Morning finds every bed slept in. Nobody died last night.",
+    "A rare peaceful night. Nobody died, though nobody slept well either.",
+]
 
 BOT_NAMES = ["Vinnie", "Rosa", "Sal", "Carmela", "Tony", "Gina", "Paulie",
              "Lucia", "Frankie", "Bianca", "Marco", "Sophia", "Enzo", "Nina"]
@@ -157,6 +203,10 @@ class Player:
         self.alive = True
         self.mem = {"susp": {}, "checked": {}}
 
+    def present(self):
+        """Bots are always present; a human counts as present while connected or within the grace period."""
+        return self.bot or self.connected or (time.time() - self.last_seen) < PRESENCE_GRACE_SECONDS
+
 
 class Room:
     def __init__(self, code, solo=False):
@@ -170,7 +220,7 @@ class Room:
         self.round = 0
         self.settings = {
             "narration": "auto",      # auto (text-to-speech) | human (host reads) | text
-            "speed": "fast" if solo else "normal",
+            "speed": "untimed",       # untimed | fast | normal | relaxed
             "reveal_votes": True,
             "third_mafia": False,     # host option: add a third Mafia when 10 players are seated
         }
@@ -187,6 +237,7 @@ class Room:
         self.last_votes = {}          # ballots from the previous day
         self.quiet_rounds = 0         # consecutive rounds with no death or elimination
         self.night_death = False
+        self.phase_start = time.time()
         self.scheduled = []           # (due_time, phase_id, callable)
         self.version = 0
         self.created = time.time()
@@ -221,11 +272,26 @@ class Room:
         self.add_log("system", text)
 
     def timers(self):
-        return SPEEDS.get(self.settings.get("speed"), SPEEDS["normal"])
+        return SPEEDS.get(self.settings.get("speed"), SPEEDS["untimed"])
+
+    def untimed(self):
+        return self.timers()[0] is None
+
+    def phase_seconds(self, idx):
+        """Seconds for night (0), day (1) or vote (2); untimed paces use the safety limit."""
+        secs = self.timers()[idx]
+        return secs if secs else UNTIMED_SAFETY_SECONDS
+
+    def ack_seconds(self):
+        """How long a 'press Continue' screen may wait before moving on by itself."""
+        if not any(p.connected for p in self.humans()):
+            return 15                       # nobody human is watching; keep the bots moving
+        return UNTIMED_SAFETY_SECONDS if self.untimed() else ACK_TIMED_SECONDS
 
     def set_phase(self, name, seconds=None):
         self.phase = name
         self.phase_id += 1
+        self.phase_start = time.time()
         self.phase_end = (time.time() + seconds) if seconds else None
         self.scheduled = []
         self.bump()
@@ -249,6 +315,31 @@ class Room:
     def require_host(self, pid):
         if pid != self.host_id:
             raise GameError("Only the host can do that.")
+
+    def pending_players(self):
+        """Humans the current phase is still waiting on."""
+        if self.phase == "night" and self.night:
+            return [p for p in self.alive_humans()
+                    if p.role in ("mafia", "doctor", "detective") and p.pid not in self.night["acted"]]
+        if self.phase == "vote":
+            return [p for p in self.alive_humans() if p.pid not in self.votes]
+        if self.phase in ("intro", "day", "dusk"):
+            return [p for p in self.ack_needed() if p.pid not in self.ready]
+        return []
+
+    def waiting_on(self, p):
+        """Should the game keep waiting for this human? Untimed games wait for everyone who has not
+        plainly left; timed games wait while the player is present (connected or within grace)."""
+        if p.bot:
+            return True
+        if self.untimed():
+            return True
+        return p.present()
+
+    def can_skip_absent(self):
+        """The host may move on only when everyone still pending has been absent past the grace period."""
+        pend = self.pending_players()
+        return bool(pend) and all(not p.present() for p in pend)
 
     def in_game(self):
         return self.phase not in ("lobby", "ended")
@@ -319,7 +410,7 @@ class Room:
             self.check_night_done()
         elif self.phase == "vote":
             self.check_vote_done()
-        elif self.phase == "day":
+        elif self.phase in ("day", "intro", "dusk"):
             self.check_ready()
 
     def update_setting(self, key, value):
@@ -373,13 +464,14 @@ class Room:
         mafia = self.mafia_pids()
         self.system("Game %d started with %d players: %d Mafia, 1 Doctor, 1 Detective, %d Citizens."
                     % (self.games_played, n, len(mafia), n - len(mafia) - 2))
-        self.narrate("Welcome to Family Game Night. The cards have been dealt. "
-                     "Look at your secret role card now, and show it to no one.")
-        self.narrate("Everyone plays from their own screen. Keep your role card hidden from the people around you.")
+        self.narrate(random.choice(OPENING_STORIES))
+        self.narrate("The cards have been dealt. Look at your secret role card now, keep it hidden from the people "
+                     "around you, and press Continue when you are ready.")
         if len(mafia) > 1:
             names = [self.players[m].name for m in mafia]
             self.narrate("Mafia: your partners in crime are %s." % " and ".join(names), private=mafia)
-        self.set_phase("intro", INTRO_SECONDS)
+        self.ready = set()
+        self.set_phase("intro", self.ack_seconds())
 
     def check_win(self):
         if self.phase == "ended":
@@ -428,10 +520,10 @@ class Room:
 
     def begin_night(self):
         self.round += 1
-        night_secs = self.timers()[0]
+        night_secs = self.phase_seconds(0)
         self.night = {"mafia": {}, "doctor": None, "detective": None, "acted": set()}
         self.set_phase("night", night_secs)
-        self.narrate("Night %d falls over the town. The streets empty and the doors lock." % self.round)
+        self.narrate(random.choice(NIGHT_LINES) % self.round)
         self.narrate("Mafia, it is time. Choose tonight's victim on your screen.")
         if any(p.role == "doctor" for p in self.alive_players()):
             self.narrate("Doctor, choose someone to protect tonight.")
@@ -476,10 +568,12 @@ class Room:
         if self.phase != "night" or not self.night:
             return
         actors = [p for p in self.alive_players()
-                  if p.role in ("mafia", "doctor", "detective") and (p.bot or p.connected)]
+                  if p.role in ("mafia", "doctor", "detective") and self.waiting_on(p)]
         if all(p.pid in self.night["acted"] for p in actors):
-            # Resolve shortly (a small delay keeps the end of night from revealing who acted last).
-            self.phase_end = min(self.phase_end or 1e18, time.time() + 2.5)
+            # Everyone has acted: end the night soon, but let the narration finish first and keep a
+            # small delay so the end of night does not reveal who acted last.
+            earliest = max(self.phase_start + MIN_NIGHT_SECONDS, time.time() + 2.5)
+            self.phase_end = min(self.phase_end or 1e18, earliest)
 
     def resolve_night(self):
         n = self.night or {"mafia": {}, "doctor": None, "detective": None, "acted": set()}
@@ -518,14 +612,14 @@ class Room:
             self.learn_from_night_death(victim)
         else:
             self.night_death = False
-        self.narrate("The sun rises on Day %d. The town awakens." % self.round)
+        self.narrate(random.choice(DAWN_LINES) % self.round)
         if victim:
             self.narrate("Last night, %s was murdered by the Mafia. %s was a %s."
                          % (victim.name, victim.name, role_name(victim.role)))
         elif target and saved:
             self.narrate("Last night the Mafia struck, but the Doctor was there in time. Nobody died.")
         else:
-            self.narrate("The night passed quietly. Nobody died.")
+            self.narrate(random.choice(QUIET_LINES))
         if self.check_win():
             return
         self.begin_day()
@@ -533,7 +627,7 @@ class Room:
     # ---------------- day ----------------
 
     def begin_day(self):
-        day_secs = self.timers()[1]
+        day_secs = self.phase_seconds(1)
         if not any(p.connected for p in self.alive_humans()):
             day_secs = min(day_secs, 15)      # nobody human left to talk; keep it moving
         self.ready = set()
@@ -541,8 +635,12 @@ class Room:
         self.last_accusations = self.accusations
         self.accusations = []
         self.set_phase("day", day_secs)
-        self.narrate("The town gathers to discuss. Who do you suspect? "
-                     "Voting begins when the timer ends, or when everyone is ready.")
+        if self.untimed():
+            self.narrate("The town gathers to discuss. Who do you suspect? "
+                         "Voting begins when everyone is ready.")
+        else:
+            self.narrate("The town gathers to discuss. Who do you suspect? "
+                         "Voting begins when the timer ends, or when everyone is ready.")
         for b in self.alive_players():
             if not b.bot:
                 continue
@@ -553,11 +651,21 @@ class Room:
                 self.schedule(random.uniform(1.5, max(3.0, min(14.0, day_secs - 6))),
                               lambda b=b: self.bot_day_chat(b))
 
+    def ack_needed(self):
+        """Players whose Continue / Ready press is needed in the current phase."""
+        if self.phase == "day":
+            return [p for p in self.alive_humans() if self.waiting_on(p)]
+        if self.phase in ("intro", "dusk"):
+            return [p for p in self.humans() if self.waiting_on(p)]
+        return []
+
     def toggle_ready(self, pid):
-        if self.phase != "day":
+        if self.phase not in ("intro", "day", "dusk"):
             raise GameError("There is nothing to be ready for right now.")
         p = self.players.get(pid)
-        if not p or not p.alive:
+        if not p:
+            raise GameError("Unknown player.")
+        if self.phase == "day" and not p.alive:
             raise GameError("Only living players can call for a vote.")
         if pid in self.ready:
             self.ready.discard(pid)
@@ -567,23 +675,39 @@ class Room:
         self.check_ready()
 
     def check_ready(self):
-        if self.phase != "day":
-            return
-        humans = [p for p in self.alive_humans() if p.connected]
-        if humans and all(p.pid in self.ready for p in humans):
+        needed = self.ack_needed()
+        if needed and all(p.pid in self.ready for p in needed):
+            self.advance()
+
+    def advance(self):
+        if self.phase == "day":
             self.begin_vote()
+        elif self.phase in ("intro", "dusk"):
+            self.begin_night()
 
     def call_vote(self, pid):
+        """Host override: move the current waiting phase along."""
         self.require_host(pid)
-        if self.phase != "day":
-            raise GameError("Voting can only be called during the day.")
-        self.system("The host has called the vote.")
-        self.begin_vote()
+        if self.phase == "day":
+            self.system("The host has called the vote.")
+            self.advance()
+        elif self.phase in ("intro", "dusk"):
+            self.system("The host moved the game along.")
+            self.advance()
+        elif self.phase in ("night", "vote"):
+            if not self.can_skip_absent():
+                raise GameError("Players who are still here have not finished yet.")
+            names = ", ".join(p.name for p in self.pending_players())
+            self.system("The host moved on without %s (absent)." % names)
+            self.phase_end = time.time()      # resolves on the next tick
+            self.bump()
+        else:
+            raise GameError("There is nothing to move along right now.")
 
     # ---------------- voting ----------------
 
     def begin_vote(self):
-        vote_secs = self.timers()[2]
+        vote_secs = self.phase_seconds(2)
         self.votes = {}
         self.set_phase("vote", vote_secs)
         self.narrate("It is time to vote. Choose who to eliminate, or skip if you are unsure. "
@@ -615,7 +739,7 @@ class Room:
     def check_vote_done(self):
         if self.phase != "vote":
             return
-        voters = [p for p in self.alive_players() if p.bot or p.connected]
+        voters = [p for p in self.alive_players() if self.waiting_on(p)]
         if voters and all(p.pid in self.votes for p in voters):
             self.phase_end = min(self.phase_end or 1e18, time.time() + 1.5)
 
@@ -663,8 +787,9 @@ class Room:
             if self.quiet_rounds >= 3:
                 self.end_game("draw")
                 return
-        self.set_phase("dusk", DUSK_SECONDS)
-        self.narrate("Dusk settles over the town. Night is coming.")
+        self.ready = set()
+        self.set_phase("dusk", self.ack_seconds())
+        self.narrate("Dusk settles over the town. Press Continue when you are ready for night to fall.")
 
     # ---------------- chat ----------------
 
@@ -700,6 +825,9 @@ class Room:
                         pass
                     except Exception:
                         traceback.print_exc()
+        if self.phase in ("night", "vote", "intro", "day", "dusk") and int(now) % 5 == 0 and not self.untimed():
+            # In timed paces a player who left may stop blocking once the grace period passes.
+            self.after_roster_change()
         if self.phase_end and now >= self.phase_end:
             self.phase_end = None
             phase = self.phase
@@ -905,7 +1033,7 @@ class Room:
                 d["role"] = p.role
             if self.phase == "vote":
                 d["voted"] = p.pid in self.votes
-            if self.phase == "day":
+            if self.phase in ("day", "intro", "dusk"):
                 d["ready"] = p.pid in self.ready
             if night and is_mafia and p.role == "mafia" and p.pid in night["mafia"]:
                 tp = self.players.get(night["mafia"][p.pid])
@@ -924,6 +1052,10 @@ class Room:
             "alive_count": len(self.alive_players()),
             "mafia_count": len(self.mafia_pids(alive_only=True)) if self.in_game() or ended else 0,
             "ready_count": len(self.ready), "votes_cast": len(self.votes),
+            "timed": not self.untimed(), "ack_needed": len(self.ack_needed()),
+            "pending_count": len(self.pending_players()),
+            "pending_names": [p.name for p in self.pending_players()] if self.phase in ("vote", "intro", "day", "dusk") else [],
+            "can_skip": self.can_skip_absent(),
         }
         if me:
             view["you"] = {
@@ -1466,6 +1598,7 @@ table.roles td:last-child{text-align:right;color:var(--gold)}
               </select></div>
             <div><label>Pace</label>
               <select id="set-speed" data-key="speed">
+                <option value="untimed">Untimed — wait for everyone</option>
                 <option value="fast">Fast</option>
                 <option value="normal">Normal</option>
                 <option value="relaxed">Relaxed</option>
@@ -1557,6 +1690,7 @@ table.roles td:last-child{text-align:right;color:var(--gold)}
       <li>Detective: be careful when you share what you know — the Mafia are listening.</li>
       <li>Mafia: vote with the crowd, and never defend your partner too hard.</li>
       <li>Playing in the same room? Use <b>Human narrator</b> mode and let the host read the script aloud with a dramatic voice.</li>
+      <li>The default pace is <b>Untimed</b>: nothing moves until everyone has pressed Continue or Ready, and the host can always move things along. Choose Fast, Normal or Relaxed in the lobby if you prefer a countdown.</li>
     </ul>
     <p class="small">Every game has 2 Mafia, 1 Doctor and 1 Detective; everyone else is a Citizen. With a full table of 10, the host can choose to add a third Mafia.</p>
   </div>
@@ -1699,6 +1833,7 @@ function renderPlayers(){
     if(!p.alive)st='☠ '+(p.role?ROLE[p.role].name:'Eliminated');
     else if(S.phase==='vote')st=p.voted?'✓ voted':'deciding…';
     else if(S.phase==='day')st=p.ready?'✓ ready to vote':'discussing';
+    else if(S.phase==='intro'||S.phase==='dusk')st=p.bot?'ready':(p.ready?'✓ ready':'reading…');
     else if(S.phase==='night'){ if(mafia&&p.role==='mafia'&&p.pid!==me.pid)st=p.pick?('→ '+esc(p.pick)):'choosing…'; else st='🌙 night'; }
     else if(S.phase==='ended')st=p.role?ROLE[p.role].icon+' '+ROLE[p.role].name:'';
     var corner=(p.host?'👑':'')+(p.bot?'🤖':'');
@@ -1712,7 +1847,7 @@ function renderAction(){
   var me=S.you, el=$('#action'), h='';
   var selName=selected?esc(nameOf(selected)):null;
   if(S.phase==='intro'){
-    h='<h3>GET READY</h3><div class="big">Look at your role card and keep it secret. Night falls shortly…</div>';
+    h='<h3>GET READY</h3><div class="big">Read your role card and keep it secret. Night falls when everyone has pressed Continue.</div>'+ackButtons('Continue — I know my role');
   }else if(S.phase==='night'){
     if(!me.alive){h='<h3>NIGHT</h3><div class="big">👻 You watch from beyond. The living have work to do.</div>';}
     else if(me.role==='mafia'){
@@ -1734,7 +1869,7 @@ function renderAction(){
   }else if(S.phase==='day'){
     h='<h3>DISCUSSION</h3>';
     if(me.alive){
-      h+='<div class="big">Talk it out. Who is lying? When you are done, press ready.</div><div class="btns"><button class="'+(me.ready?'ghost':'gold')+'" id="btn-ready">'+(me.ready?'✓ Ready (tap to undo)':'I\'m ready to vote')+'</button>'+(me.is_host?'<button id="btn-callvote">Call the vote now</button>':'')+'</div><p class="small muted">'+S.ready_count+' ready · voting starts when the timer ends or everyone is ready.</p>';
+      h+='<div class="big">Talk it out. Who is lying? When you are done, press ready.</div>'+ackButtons('I\'m ready to vote','Start the vote now')+'<p class="small muted">'+(S.timed?'Voting starts when the timer ends or when everyone is ready.':'Voting starts when everyone is ready.')+'</p>';
     }else h+='<div class="big">👻 The dead may watch, but not speak.</div>';
     if(me.role==='detective')h+=detFindings();
   }else if(S.phase==='vote'){
@@ -1744,9 +1879,15 @@ function renderAction(){
     else h+='<div class="big">Tap a player above to accuse them, or skip.</div><div class="btns"><button class="gold" id="btn-confirm" '+(selected?'':'disabled')+'>'+(selName?'Vote to eliminate '+selName:'Select a player')+'</button><button class="ghost" id="btn-skip">Skip (no vote)</button></div><p class="small muted">Nobody sees your ballot until voting ends'+(S.settings.reveal_votes?'.':' — and ballots stay secret in this room.')+'</p>';
     if(me.role==='detective')h+=detFindings();
   }else if(S.phase==='dusk'){
-    h='<h3>DUSK</h3><div class="big">The verdict is in. Night falls again soon…</div>';
+    h='<h3>DUSK</h3><div class="big">The verdict is in. Night falls when everyone has pressed Continue.</div>'+ackButtons('Continue to night');
   }else if(S.phase==='ended'){
     h='<h3>GAME OVER</h3><div class="big">'+(S.winner==='town'?'🏆 The Town wins!':S.winner==='draw'?'🤝 Stalemate — it\'s a draw.':'🕴️ The Mafia win!')+'</div>'+(me.is_host?'<div class="btns"><button class="gold" id="btn-again">Play again (same room)</button></div>':'<p class="small muted">Waiting for the host to start another round…</p>');
+  }
+  if(S.phase==='night'||S.phase==='vote'){
+    if(S.pending_count>0){
+      h+='<p class="small muted">Waiting for '+S.pending_count+' player'+(S.pending_count===1?'':'s')+(S.phase==='vote'&&S.pending_names.length?' ('+esc(S.pending_names.join(', '))+')':'')+'… the game will not move on without them.</p>';
+      if(me.is_host&&S.can_skip)h+='<div class="btns"><button class="ghost" id="btn-callvote">Skip absent players</button></div>';
+    }
   }
   el.innerHTML=h;
   var c=$('#btn-confirm');if(c)c.onclick=function(){if(!selected)return;var t=selected;selected=null;if(S.phase==='night')act('night_action',{target:t});else act('vote',{target:t});};
@@ -1754,6 +1895,15 @@ function renderAction(){
   var rd=$('#btn-ready');if(rd)rd.onclick=function(){act('ready');};
   var cv=$('#btn-callvote');if(cv)cv.onclick=function(){act('call_vote');};
   var ag=$('#btn-again');if(ag)ag.onclick=function(){act('play_again');};
+}
+function ackButtons(label,hostLabel){
+  var me=S.you;
+  var canAck=(S.phase==='day')?me.alive:true;
+  var h='<div class="btns">';
+  if(canAck)h+='<button class="'+(me.ready?'ghost':'gold')+'" id="btn-ready">'+(me.ready?'✓ Ready (tap to undo)':label)+'</button>';
+  if(me.is_host)h+='<button id="btn-callvote">'+(S.can_skip?'Skip absent players':(hostLabel||'Everyone continue'))+'</button>';
+  h+='</div><p class="small muted">'+S.ready_count+' of '+S.ack_needed+' ready'+(S.pending_names&&S.pending_names.length?' · waiting for '+esc(S.pending_names.join(', ')):'')+'</p>';
+  return h;
 }
 function detFindings(){
   var r=S.you.det_results||[];if(!r.length)return '';
@@ -1803,7 +1953,7 @@ function sendChat(){var inp=$('#chat'),t=inp.value.trim();if(!t)return;inp.value
 /* ---------- timer ---------- */
 function tickTimer(){
   var el=$('#g-timer');
-  if(!timerEnd||!S||S.phase==='lobby'){el.textContent='--';el.classList.remove('low');return;}
+  if(!timerEnd||!S||S.phase==='lobby'||!S.timed){el.textContent=(S&&!S.timed&&S.phase!=='lobby')?'∞':'--';el.classList.remove('low');return;}
   var s=Math.max(0,Math.ceil((timerEnd-Date.now())/1000));
   el.textContent=Math.floor(s/60)+':'+('0'+(s%60)).slice(-2);
   el.classList.toggle('low',s<=10&&s>0);
@@ -1839,6 +1989,15 @@ function nextSpeech(){
 }
 function unlockAudio(){ if('speechSynthesis' in window){try{var u=new SpeechSynthesisUtterance(' ');u.volume=0;speechSynthesis.speak(u);}catch(e){}} document.removeEventListener('click',unlockAudio);document.removeEventListener('touchend',unlockAudio);}
 document.addEventListener('click',unlockAudio);document.addEventListener('touchend',unlockAudio);
+
+/* ---------- keep the screen awake during a game (prevents the phone from dropping out) ---------- */
+var wakeLock=null;
+function keepAwake(){
+  if(!('wakeLock' in navigator)||document.hidden)return;
+  if(S&&S.phase!=='lobby'&&!wakeLock){navigator.wakeLock.request('screen').then(function(w){wakeLock=w;w.addEventListener('release',function(){wakeLock=null;});}).catch(function(){});}
+}
+setInterval(keepAwake,5000);
+document.addEventListener('visibilitychange',function(){if(!document.hidden)keepAwake();});
 
 /* ---------- wiring ---------- */
 $('#name').value=localStorage.getItem(NAME_KEY)||'';
