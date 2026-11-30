@@ -4,7 +4,7 @@
 MAFIA: Family Game Night
 Tagline: Trust No One. Question Everything.
 
-Version 1.5 — Solo Practice Edition
+Version 1.6 — Solo Practice Edition
 
 A complete, single-file Mafia party game server.
   * Python standard library ONLY (no pip installs, no paid hosting required)
@@ -39,7 +39,7 @@ from urllib.parse import urlparse, parse_qs
 
 APP_NAME = "MAFIA: Family Game Night"
 TAGLINE = "Trust No One. Question Everything."
-VERSION = "1.5"
+VERSION = "1.6"
 EDITION = "Solo Practice Edition"
 
 PORT = int(os.environ.get("PORT", "10000"))
@@ -165,8 +165,15 @@ def new_room_code():
             return code
 
 
-def build_roles(n, third_mafia=False):
-    mafia = 3 if (third_mafia and n >= 10) else 2   # 2 Mafia; optional 3rd at a full table of 10
+def mafia_count_for(n, setting="auto"):
+    """Auto: 1 Mafia for 6-7 players, 2 for 8-10. The host may force 1, 2 or 3."""
+    if setting in ("1", "2", "3"):
+        return int(setting)
+    return 1 if n <= 7 else 2
+
+
+def build_roles(n, mafia_setting="auto"):
+    mafia = mafia_count_for(n, mafia_setting)
     roles = ["mafia"] * mafia + ["doctor", "detective"]
     roles += ["citizen"] * (n - len(roles))
     return roles
@@ -219,11 +226,13 @@ class Room:
         self.phase_end = None
         self.round = 0
         self.settings = {
-            "narration": "auto",      # auto (text-to-speech) | human (host reads) | text
+            "mode": "online",         # online (everyone on their own device) | inperson (same room)
+            "narration": "human",     # in-person only: human (host reads script) | hostvoice (host device speaks)
             "speed": "untimed",       # untimed | fast | normal | relaxed
             "reveal_votes": True,
-            "third_mafia": False,     # host option: add a third Mafia when 10 players are seated
+            "mafia_count": "auto",    # auto | 1 | 2 | 3
         }
+        self.doctor_prev_self = False # did the Doctor protect themself last night? (no two nights in a row)
         self.log = []
         self.log_seq = 0
         self.night = None
@@ -414,17 +423,23 @@ class Room:
             self.check_ready()
 
     def update_setting(self, key, value):
-        if key == "narration":
-            if value not in ("auto", "human", "text"):
+        if key == "mode":
+            if value not in ("online", "inperson"):
+                raise GameError("Unknown play mode.")
+            self.settings[key] = value
+        elif key == "narration":
+            if value not in ("human", "hostvoice"):
                 raise GameError("Unknown narration mode.")
             self.settings[key] = value
+        elif key == "mafia_count":
+            if str(value) not in ("auto", "1", "2", "3"):
+                raise GameError("Unknown Mafia count.")
+            self.settings[key] = str(value)
         elif key == "speed":
             if value not in SPEEDS:
                 raise GameError("Unknown pace.")
             self.settings[key] = value
         elif key == "reveal_votes":
-            self.settings[key] = value in (True, "true", "True", 1, "1", "yes")
-        elif key == "third_mafia":
             self.settings[key] = value in (True, "true", "True", 1, "1", "yes")
         else:
             raise GameError("Unknown setting.")
@@ -442,7 +457,10 @@ class Room:
             raise GameError("You need at least %d players. Invite friends or add computer players." % MIN_PLAYERS)
         if n > MAX_PLAYERS:
             raise GameError("Too many players (%d max)." % MAX_PLAYERS)
-        roles = build_roles(n, bool(self.settings.get("third_mafia")))
+        mafia_n = mafia_count_for(n, self.settings.get("mafia_count", "auto"))
+        if n - mafia_n - 2 < 1 or mafia_n >= n - mafia_n:
+            raise GameError("Too many Mafia for %d players. Choose a smaller Mafia count." % n)
+        roles = build_roles(n, self.settings.get("mafia_count", "auto"))
         random.shuffle(roles)
         for p, r in zip(self.players.values(), roles):
             p.reset_for_game()
@@ -459,6 +477,7 @@ class Room:
         self.last_votes = {}
         self.quiet_rounds = 0
         self.night_death = False
+        self.doctor_prev_self = False
         self.log = []
         self.games_played += 1
         mafia = self.mafia_pids()
@@ -470,6 +489,8 @@ class Room:
         if len(mafia) > 1:
             names = [self.players[m].name for m in mafia]
             self.narrate("Mafia: your partners in crime are %s." % " and ".join(names), private=mafia)
+        else:
+            self.narrate("Mafia: you work alone tonight. Nobody else knows who you are.", private=mafia)
         self.ready = set()
         self.set_phase("intro", self.ack_seconds())
 
@@ -555,6 +576,8 @@ class Room:
             self.add_log("mafia", "%s wants to target %s." % (p.name, t.name),
                          private=self.mafia_pids())
         elif p.role == "doctor":
+            if target == pid and self.doctor_prev_self:
+                raise GameError("You protected yourself last night. Tonight you must protect someone else.")
             self.night["doctor"] = target
         elif p.role == "detective":
             if target == pid:
@@ -589,6 +612,8 @@ class Room:
             top = max(counts.values())
             target = random.choice([t for t, c in counts.items() if c == top])
         saved = target is not None and n["doctor"] == target
+        doc = next((p for p in self.players.values() if p.role == "doctor"), None)
+        self.doctor_prev_self = bool(doc and n["doctor"] == doc.pid)
         if n["detective"]:
             det, t = n["detective"]
             dp, tp = self.players.get(det), self.players.get(t)
@@ -865,7 +890,7 @@ class Room:
             self.add_log("mafia", line, who=b.name, private=self.mafia_pids())
         elif b.role == "doctor":
             others = [p for p in alive if p.pid != b.pid]
-            if random.random() < 0.3 or not others:
+            if (random.random() < 0.3 and not self.doctor_prev_self) or not others:
                 target = b
             else:
                 target = weighted_choice(others, lambda p: 1.0 + self.heat.get(p.pid, 0.0))
@@ -1065,6 +1090,7 @@ class Room:
                 "voted": self.votes.get(pid) if self.phase == "vote" else None,
                 "ready": pid in self.ready,
                 "det_results": self.detective_results.get(pid, []) if me.role == "detective" else [],
+                "can_self_save": not self.doctor_prev_self,
             }
             if night and pid in night["acted"]:
                 pick = None
@@ -1428,11 +1454,17 @@ ul.plist{list-style:none;margin:0;padding:0}
 ul.plist li{display:flex;align-items:center;padding:.5em .4em;border-bottom:1px solid var(--line)}
 ul.plist li:last-child{border-bottom:0}
 ul.plist .nm{flex:1;font-size:1.1rem}
-.setgrid{display:grid;grid-template-columns:1fr 1fr 1fr 1fr;gap:10px}
+.setgrid{display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px}
 .setgrid label{display:block;font-size:.75rem;letter-spacing:.1em;color:var(--gold);font-family:"Cinzel",serif;margin-bottom:4px}
 /* Game */
 .gamebar{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 14px;margin-bottom:12px;
-  border:1px solid var(--gold3);border-radius:14px;background:linear-gradient(90deg,#1c0a10,#2a0f1a 50%,#1c0a10);box-shadow:var(--shadow)}
+  border:1px solid var(--gold3);border-radius:14px;background:linear-gradient(90deg,#1c0a10,#2a0f1a 50%,#1c0a10);box-shadow:var(--shadow);
+  position:sticky;top:6px;z-index:30}
+.turnbadge{display:none;font-family:"Cinzel",serif;font-size:.72rem;letter-spacing:.1em;color:#2a1208;background:linear-gradient(180deg,var(--gold2),var(--gold));
+  border-radius:8px;padding:.35em .6em;cursor:pointer;animation:pulse 1.2s infinite;white-space:nowrap}
+.turnbadge.on{display:inline-block}
+.action.attention{border-color:var(--gold2);box-shadow:0 0 0 2px var(--gold2),0 0 22px rgba(232,207,138,.35)}
+.narsel{font-size:.8rem;padding:.35em .5em;width:auto;border-radius:8px}
 .gamebar .ph{font-family:"Cinzel",serif;font-weight:700;color:var(--gold2);font-size:1.05rem;letter-spacing:.05em}
 .timer{font-family:"Cinzel",serif;font-size:1.5rem;font-weight:900;color:var(--gold2);min-width:3.2em;text-align:center;
   padding:.1em .4em;border:1px solid var(--gold3);border-radius:10px;background:rgba(0,0,0,.4)}
@@ -1507,7 +1539,7 @@ table.roles td:last-child{text-align:right;color:var(--gold)}
 @media(max-width:520px){
   .home-grid{grid-template-columns:1fr}
   .setgrid{grid-template-columns:1fr}
-  .gamebar{padding:8px 10px}.gamebar .ph{font-size:.9rem}
+  .gamebar{padding:8px 10px}.gamebar .ph{font-size:.9rem}.gamebar .row{flex-wrap:nowrap;gap:6px}.timer{font-size:1.1rem;min-width:2.6em}.turnbadge{font-size:.62rem;padding:.3em .45em}
   .grid{grid-template-columns:repeat(auto-fill,minmax(118px,1fr))}
   .log{height:40vh}
 }
@@ -1590,11 +1622,15 @@ table.roles td:last-child{text-align:right;color:var(--gold)}
         <div class="panel">
           <h3>Game Settings</h3>
           <div class="setgrid" style="margin-top:10px">
-            <div><label>Narration</label>
+            <div><label>Play mode</label>
+              <select id="set-mode" data-key="mode">
+                <option value="online">Online — everyone on their own device</option>
+                <option value="inperson">In person — same room</option>
+              </select></div>
+            <div id="narration-wrap"><label>Narrator (in person)</label>
               <select id="set-narration" data-key="narration">
-                <option value="auto">Automatic voice</option>
-                <option value="human">Human narrator (host reads)</option>
-                <option value="text">Text only</option>
+                <option value="human">Human narrator — host reads the script</option>
+                <option value="hostvoice">Host device — host's phone speaks</option>
               </select></div>
             <div><label>Pace</label>
               <select id="set-speed" data-key="speed">
@@ -1608,13 +1644,15 @@ table.roles td:last-child{text-align:right;color:var(--gold)}
                 <option value="true">After each vote</option>
                 <option value="false">Never (totals only)</option>
               </select></div>
-            <div><label>Mafia at 10 players</label>
-              <select id="set-third_mafia" data-key="third_mafia">
-                <option value="false">2 Mafia</option>
-                <option value="true">3 Mafia</option>
+            <div><label>Mafia</label>
+              <select id="set-mafia_count" data-key="mafia_count">
+                <option value="auto">Auto (1 for 6–7, 2 for 8–10)</option>
+                <option value="1">1 Mafia</option>
+                <option value="2">2 Mafia</option>
+                <option value="3">3 Mafia</option>
               </select></div>
           </div>
-          <p class="small muted" style="margin:10px 0 0">Only the host can change settings. Voice narration uses your device's built-in speech — tap 🔊 to mute on your own device.</p>
+          <p class="small muted" style="margin:10px 0 0" id="settings-note">Only the host can change settings.</p>
         </div>
         <div class="row spread">
           <button class="ghost" id="btn-howto2">How to Play</button>
@@ -1631,7 +1669,8 @@ table.roles td:last-child{text-align:right;color:var(--gold)}
   <div class="gamebar">
     <div><div class="ph" id="g-phase">Night</div><div class="small muted" id="g-room"></div></div>
     <div class="row">
-      <button class="iconbtn" id="btn-mute" title="Mute narration">🔊</button>
+      <span class="turnbadge" id="turnbadge">⚡ YOUR TURN</span>
+      <select class="narsel" id="narsel" title="Narration on this device"><option value="voice">🔊 Voice</option><option value="text">📝 Text</option></select>
       <div class="timer" id="g-timer">--</div>
     </div>
   </div>
@@ -1689,10 +1728,10 @@ table.roles td:last-child{text-align:right;color:var(--gold)}
       <li>Keep your role card hidden — tap it to cover it when others are near.</li>
       <li>Detective: be careful when you share what you know — the Mafia are listening.</li>
       <li>Mafia: vote with the crowd, and never defend your partner too hard.</li>
-      <li>Playing in the same room? Use <b>Human narrator</b> mode and let the host read the script aloud with a dramatic voice.</li>
+      <li>Playing in the same room? Choose <b>In person</b> in the lobby, then either <b>Human narrator</b> (the host reads the script aloud) or <b>Host device</b> (only the host's phone speaks). Playing <b>Online</b>, each player picks Voice or Text on their own device.</li>
       <li>The default pace is <b>Untimed</b>: nothing moves until everyone has pressed Continue or Ready, and the host can always move things along. Choose Fast, Normal or Relaxed in the lobby if you prefer a countdown.</li>
     </ul>
-    <p class="small">Every game has 2 Mafia, 1 Doctor and 1 Detective; everyone else is a Citizen. With a full table of 10, the host can choose to add a third Mafia.</p>
+    <p class="small">Auto deal: 1 Mafia with 6–7 players, 2 Mafia with 8–10, plus 1 Doctor and 1 Detective; everyone else is a Citizen. The host can force 1, 2 or 3 Mafia. The Doctor may protect themself, but not two nights in a row.</p>
   </div>
 </div>
 
@@ -1703,10 +1742,10 @@ table.roles td:last-child{text-align:right;color:var(--gold)}
 (function(){
 'use strict';
 var $=function(s){return document.querySelector(s);};
-var SESSION_KEY='mfgn_session', NAME_KEY='mfgn_name', MUTE_KEY='mfgn_muted';
+var SESSION_KEY='mfgn_session', NAME_KEY='mfgn_name', NAR_KEY='mfgn_narration';
 var sess=null; try{sess=JSON.parse(localStorage.getItem(SESSION_KEY)||'null');}catch(e){}
 var S=null, es=null, timerEnd=null, lastPhaseId=null, selected=null, lastSpoken=null;
-var muted=localStorage.getItem(MUTE_KEY)==='1', roleHidden=false, speakQueue=[], speaking=false, voice=null;
+var myNarration=localStorage.getItem(NAR_KEY)||'voice', roleHidden=false, speakQueue=[], speaking=false, voice=null;
 var ROLE={mafia:{icon:'🕴️',name:'Mafia',team:'MAFIA',desc:'Each night, choose a victim together with your fellow Mafia. By day, blend in, deflect suspicion and steer the vote toward innocent townsfolk.'},
   doctor:{icon:'🩺',name:'Doctor',team:'TOWN',desc:'Each night, choose one person to protect (you may protect yourself). If the Mafia target that person, they survive.'},
   detective:{icon:'🔍',name:'Detective',team:'TOWN',desc:'Each night, investigate one person. You secretly learn whether they are Mafia. Reveal too much and the Mafia will come for you.'},
@@ -1767,7 +1806,9 @@ function renderLobby(){
   $('#lobby-code').textContent=S.room;
   $('#invite-link').value=location.origin+'/?room='+S.room;
   var host=S.you.is_host, st=S.settings;
-  ['narration','speed','reveal_votes','third_mafia'].forEach(function(k){var el=$('#set-'+k);el.disabled=!host;el.value=String(st[k]);});
+  ['mode','narration','speed','reveal_votes','mafia_count'].forEach(function(k){var el=$('#set-'+k);el.disabled=!host;el.value=String(st[k]);});
+  $('#narration-wrap').style.display=(st.mode==='inperson')?'':'none';
+  $('#settings-note').textContent=(st.mode==='inperson')?(st.narration==='human'?'In person: the host reads the narrator script aloud; phones stay silent.':'In person: only the host\'s device speaks the narration; other phones stay silent.'):'Online: each player picks Voice or Text narration on their own device during the game.';
   $('#lobby-players').innerHTML=S.players.map(function(p){
     return '<li class="'+(p.connected?'':'off')+'"><span class="dot"></span><span class="nm">'+esc(p.name)+'</span>'+
       (p.host?'<span class="tag">Host</span>':'')+(p.bot?'<span class="tag bot">Computer</span>':'')+(p.pid===S.you.pid?'<span class="tag you">You</span>':'')+
@@ -1780,7 +1821,7 @@ function renderLobby(){
   $('#btn-fill').disabled=n>=S.min;
   var can=n>=S.min&&n<=S.max;
   $('#btn-start').disabled=!can;
-  var nm=(st.third_mafia&&n>=10)?3:2;
+  var nm=(st.mafia_count==='auto')?(n<=7?1:2):parseInt(st.mafia_count,10);
   $('#start-hint').textContent=can?('Ready: '+n+' players · '+nm+' Mafia, 1 Doctor, 1 Detective, '+(n-nm-2)+' Citizens'):('Need '+(S.min-n)+' more player'+(S.min-n===1?'':'s')+' — invite friends or add computer players.');
   mountLog('#lobby-log-slot');
 }
@@ -1790,9 +1831,12 @@ function renderGame(){
   $('#g-room').textContent='Room '+S.room+(S.solo?' · Solo Practice':'')+' · '+S.alive_count+' alive';
   var narr=null;for(var i=S.log.length-1;i>=0;i--){if(S.log[i].kind==='narrator'&&!S.log[i].private){narr=S.log[i];break;}}
   $('#banner-text').textContent=narr?narr.text:'';
-  $('#btn-mute').textContent=muted?'🔇':'🔊';
-  $('#btn-mute').style.display=(S.settings.narration==='auto')?'':'none';
+  var ns=$('#narsel');
+  if(S.settings.mode==='inperson'){ns.style.display='none';}else{ns.style.display='';ns.value=myNarration;}
+  var turn=myTurn();
+  var tb=$('#turnbadge');tb.classList.toggle('on',turn);
   renderRole();renderPlayers();renderAction();renderScript();renderEnd();
+  $('#action').classList.toggle('attention',turn);
   mountLog('#game-log-slot');
 }
 function renderRole(){
@@ -1812,7 +1856,7 @@ function targetable(p){
   if(S.phase==='night'){
     if(me.acted)return false;
     if(me.role==='mafia')return p.role!=='mafia';
-    if(me.role==='doctor')return true;
+    if(me.role==='doctor')return p.pid!==me.pid||me.can_self_save;
     if(me.role==='detective')return p.pid!==me.pid;
     return false;
   }
@@ -1842,6 +1886,14 @@ function renderPlayers(){
   }).join('');
   Array.prototype.forEach.call(document.querySelectorAll('.pc.targetable'),function(el){el.onclick=function(){selected=(selected===el.dataset.pid)?null:el.dataset.pid;renderPlayers();renderAction();};});
 }
+function myTurn(){
+  var me=S.you;if(!me)return false;
+  if(S.phase==='night')return me.alive&&!me.acted&&(me.role==='mafia'||me.role==='doctor'||me.role==='detective');
+  if(S.phase==='vote')return me.alive&&me.voted==null;
+  if(S.phase==='day')return me.alive&&!me.ready;
+  if(S.phase==='intro'||S.phase==='dusk')return !me.ready;
+  return false;
+}
 function nameOf(pid){for(var i=0;i<S.players.length;i++)if(S.players[i].pid===pid)return S.players[i].name;return '?';}
 function renderAction(){
   var me=S.you, el=$('#action'), h='';
@@ -1857,7 +1909,7 @@ function renderAction(){
     }else if(me.role==='doctor'){
       h='<h3>DOCTOR — PROTECT SOMEONE</h3>';
       if(me.acted)h+='<div class="big">🔒 You are watching over <b>'+esc(me.pick_name||'')+'</b> tonight. Waiting for the night to end…</div>';
-      else h+='<div class="big">Tap a player above (you may protect yourself)'+(selName?', then confirm.':'.')+'</div><div class="btns"><button class="gold" id="btn-confirm" '+(selected?'':'disabled')+'>'+(selName?'Protect '+selName:'Select someone')+'</button></div>';
+      else h+='<div class="big">Tap a player above'+(me.can_self_save?' (you may protect yourself)':'')+(selName?', then confirm.':'.')+'</div><div class="btns"><button class="gold" id="btn-confirm" '+(selected?'':'disabled')+'>'+(selName?'Protect '+selName:'Select someone')+'</button></div>'+(me.can_self_save?'':'<p class="small muted">You protected yourself last night — the Doctor may only do that every other night.</p>');
     }else if(me.role==='detective'){
       h='<h3>DETECTIVE — INVESTIGATE</h3>';
       if(me.acted)h+='<div class="big">🔒 You are investigating <b>'+esc(me.pick_name||'')+'</b>. The result arrives at dawn.</div>';
@@ -1911,7 +1963,7 @@ function detFindings(){
 }
 function renderScript(){
   var el=$('#script-slot');
-  if(S.settings.narration!=='human'||!S.you.is_host){el.innerHTML='';return;}
+  if(!(S.settings.mode==='inperson'&&S.settings.narration==='human'&&S.you.is_host)){el.innerHTML='';return;}
   var lines=S.log.filter(function(e){return e.kind==='narrator'&&!e.private;}).slice(-3);
   el.innerHTML='<div class="script"><h3>🎙️ NARRATOR SCRIPT — READ ALOUD</h3>'+lines.map(function(e,i){return '<p class="'+(i===lines.length-1?'cur':'muted')+'">'+esc(e.text)+'</p>';}).join('')+'</div>';
 }
@@ -1973,7 +2025,12 @@ if('speechSynthesis' in window){pickVoice();speechSynthesis.onvoiceschanged=pick
 function handleSpeech(){
   var narr=S.log.filter(function(e){return e.kind==='narrator'&&e.speak&&!e.private;});
   if(lastSpoken===null){lastSpoken=narr.length?narr[narr.length-1].id:0;return;}
-  narr.forEach(function(e){if(e.id>lastSpoken){lastSpoken=e.id;if(S.settings.narration==='auto'&&!muted)speak(e.text);}});
+  narr.forEach(function(e){if(e.id>lastSpoken){lastSpoken=e.id;if(shouldSpeak())speak(e.text);}});
+}
+function shouldSpeak(){
+  if(!S)return false;
+  if(S.settings.mode==='inperson')return S.settings.narration==='hostvoice'&&S.you.is_host;
+  return myNarration==='voice';
 }
 function speak(text){
   if(!('speechSynthesis' in window))return;
@@ -2017,7 +2074,8 @@ Array.prototype.forEach.call(document.querySelectorAll('select[data-key]'),funct
 function leave(){if(!confirm('Leave this room?'))return;act('leave').then(function(){if(es){es.close();es=null;}sess=null;saveSession();S=null;lastSpoken=null;show('home');});}
 $('#btn-leave-lobby').onclick=leave;$('#btn-leave-game').onclick=leave;
 $('#btn-send').onclick=sendChat;$('#chat').addEventListener('keydown',function(e){if(e.key==='Enter')sendChat();});
-$('#btn-mute').onclick=function(){muted=!muted;localStorage.setItem(MUTE_KEY,muted?'1':'0');if(muted&&'speechSynthesis' in window){speechSynthesis.cancel();speakQueue=[];speaking=false;}$('#btn-mute').textContent=muted?'🔇':'🔊';toast(muted?'Narration muted on this device':'Narration on');};
+$('#narsel').onchange=function(){myNarration=$('#narsel').value;localStorage.setItem(NAR_KEY,myNarration);if(myNarration==='text'&&'speechSynthesis' in window){speechSynthesis.cancel();speakQueue=[];speaking=false;}toast(myNarration==='voice'?'Voice narration on this device':'Text narration on this device');};
+$('#turnbadge').onclick=function(){var a=$('#action');if(a)a.scrollIntoView({behavior:'smooth',block:'center'});};
 ['#btn-howto','#btn-howto2','#btn-howto3'].forEach(function(s){$(s).onclick=function(){$('#howto').classList.add('on');};});
 $('#btn-howto-close').onclick=function(){$('#howto').classList.remove('on');};
 $('#howto').addEventListener('click',function(e){if(e.target===$('#howto'))$('#howto').classList.remove('on');});
