@@ -4,7 +4,7 @@
 MAFIA: Family Game Night
 Tagline: Trust No One. Question Everything.
 
-Version 1.6 — Solo Practice Edition
+Version 1.7 — Solo Practice Edition
 
 A complete, single-file Mafia party game server.
   * Python standard library ONLY (no pip installs, no paid hosting required)
@@ -39,7 +39,7 @@ from urllib.parse import urlparse, parse_qs
 
 APP_NAME = "MAFIA: Family Game Night"
 TAGLINE = "Trust No One. Question Everything."
-VERSION = "1.6"
+VERSION = "1.7"
 EDITION = "Solo Practice Edition"
 
 PORT = int(os.environ.get("PORT", "10000"))
@@ -56,6 +56,8 @@ SPEEDS = {
     "relaxed": (60, 180, 60),
 }
 UNTIMED_SAFETY_SECONDS = 15 * 60     # untimed phases still end eventually if a player vanishes
+DEFAULT_VOTE_SECONDS = 60            # voting is always timed: when time is up the computer votes for anyone who has not
+VOTE_TIME_CHOICES = ("auto", "30", "45", "60", "90", "120")
 MIN_NIGHT_SECONDS = 12               # let the night narration finish before dawn
 ACK_TIMED_SECONDS = 30               # timed paces: how long the "Continue" screens wait
 PRESENCE_GRACE_SECONDS = 60          # a player whose phone dozes off is not "absent" until this long
@@ -231,6 +233,7 @@ class Room:
             "speed": "untimed",       # untimed | fast | normal | relaxed
             "reveal_votes": True,
             "mafia_count": "auto",    # auto | 1 | 2 | 3
+            "vote_time": "auto",      # voting countdown in seconds: auto (pace default) | 30 | 45 | 60 | 90 | 120
         }
         self.doctor_prev_self = False # did the Doctor protect themself last night? (no two nights in a row)
         self.log = []
@@ -244,6 +247,7 @@ class Room:
         self.accusations = []         # [(accuser_pid, accused_pid)] made today (computer players)
         self.last_accusations = []    # accusations from the previous day
         self.last_votes = {}          # ballots from the previous day
+        self.auto_voted = set()       # players whose ballot the computer cast for them today
         self.quiet_rounds = 0         # consecutive rounds with no death or elimination
         self.night_death = False
         self.phase_start = time.time()
@@ -290,6 +294,14 @@ class Room:
         """Seconds for night (0), day (1) or vote (2); untimed paces use the safety limit."""
         secs = self.timers()[idx]
         return secs if secs else UNTIMED_SAFETY_SECONDS
+
+    def vote_seconds(self):
+        """Voting is mandatory and always on a clock. Auto: the pace's vote timer, or 60 s when untimed."""
+        setting = str(self.settings.get("vote_time", "auto"))
+        if setting.isdigit():
+            return int(setting)
+        secs = self.timers()[2]
+        return secs if secs else DEFAULT_VOTE_SECONDS
 
     def ack_seconds(self):
         """How long a 'press Continue' screen may wait before moving on by itself."""
@@ -435,6 +447,10 @@ class Room:
             if str(value) not in ("auto", "1", "2", "3"):
                 raise GameError("Unknown Mafia count.")
             self.settings[key] = str(value)
+        elif key == "vote_time":
+            if str(value) not in VOTE_TIME_CHOICES:
+                raise GameError("Unknown voting time.")
+            self.settings[key] = str(value)
         elif key == "speed":
             if value not in SPEEDS:
                 raise GameError("Unknown pace.")
@@ -475,6 +491,7 @@ class Room:
         self.accusations = []
         self.last_accusations = []
         self.last_votes = {}
+        self.auto_voted = set()
         self.quiet_rounds = 0
         self.night_death = False
         self.doctor_prev_self = False
@@ -732,11 +749,13 @@ class Room:
     # ---------------- voting ----------------
 
     def begin_vote(self):
-        vote_secs = self.phase_seconds(2)
+        vote_secs = self.vote_seconds()
         self.votes = {}
+        self.auto_voted = set()
         self.set_phase("vote", vote_secs)
-        self.narrate("It is time to vote. Choose who to eliminate, or skip if you are unsure. "
-                     "The person with the most votes will be eliminated.")
+        self.narrate("It is time to vote. Voting is mandatory: you have %d seconds to choose who to eliminate. "
+                     "If you do not vote in time, the computer will vote for you. "
+                     "The person with the most votes will be eliminated." % vote_secs)
         for b in self.alive_players():
             if b.bot:
                 self.schedule(random.uniform(2.0, max(3.0, min(12.0, vote_secs - 6))),
@@ -768,7 +787,30 @@ class Room:
         if voters and all(p.pid in self.votes for p in voters):
             self.phase_end = min(self.phase_end or 1e18, time.time() + 1.5)
 
+    def auto_vote_target(self, p):
+        """Pick a ballot for a player who ran out of time: lean on today's accusations, otherwise random."""
+        cands = [q for q in self.alive_players() if q.pid != p.pid]
+        if p.role == "mafia":
+            cands = [q for q in cands if q.role != "mafia"] or cands
+        if not cands:
+            return None
+        acc = self.accusation_counts(exclude=p.pid)
+        return weighted_choice(cands, lambda q: 1.0 + 2.0 * acc.get(q.pid, 0))
+
+    def cast_missing_votes(self):
+        """Voting is mandatory: the computer votes for every living player who did not vote in time."""
+        for p in self.alive_players():
+            if p.pid in self.votes:
+                continue
+            t = self.auto_vote_target(p)
+            if t is None:
+                continue
+            self.votes[p.pid] = t.pid
+            self.auto_voted.add(p.pid)
+            self.system("%s did not vote in time — the computer voted for them." % p.name)
+
     def resolve_vote(self):
+        self.cast_missing_votes()
         votes = {v: t for v, t in self.votes.items()
                  if v in self.players and self.players[v].alive}
         counts = {}
@@ -790,8 +832,9 @@ class Room:
             parts.append("Skip: %d" % skips)
         self.system("Vote tally — " + (", ".join(parts) if parts else "no votes were cast") + ".")
         if self.settings.get("reveal_votes") and votes:
-            detail = ", ".join("%s → %s" % (self.players[v].name,
-                                            "skip" if t == "skip" else self.players[t].name)
+            detail = ", ".join("%s → %s%s" % (self.players[v].name,
+                                              "skip" if t == "skip" else self.players[t].name,
+                                              " (computer)" if v in self.auto_voted else "")
                                for v, t in votes.items() if t == "skip" or t in self.players)
             self.system("Ballots: " + detail + ".")
         if eliminated:
@@ -1077,7 +1120,8 @@ class Room:
             "alive_count": len(self.alive_players()),
             "mafia_count": len(self.mafia_pids(alive_only=True)) if self.in_game() or ended else 0,
             "ready_count": len(self.ready), "votes_cast": len(self.votes),
-            "timed": not self.untimed(), "ack_needed": len(self.ack_needed()),
+            "timed": (not self.untimed()) or self.phase == "vote", "ack_needed": len(self.ack_needed()),
+            "vote_seconds": self.vote_seconds(),
             "pending_count": len(self.pending_players()),
             "pending_names": [p.name for p in self.pending_players()] if self.phase in ("vote", "intro", "day", "dusk") else [],
             "can_skip": self.can_skip_absent(),
@@ -1651,7 +1695,17 @@ table.roles td:last-child{text-align:right;color:var(--gold)}
                 <option value="2">2 Mafia</option>
                 <option value="3">3 Mafia</option>
               </select></div>
+            <div><label>Voting time</label>
+              <select id="set-vote_time" data-key="vote_time">
+                <option value="auto">Auto (60 s untimed, else pace)</option>
+                <option value="30">30 seconds</option>
+                <option value="45">45 seconds</option>
+                <option value="60">60 seconds</option>
+                <option value="90">90 seconds</option>
+                <option value="120">2 minutes</option>
+              </select></div>
           </div>
+          <p class="small muted" style="margin:10px 0 0">Voting is mandatory: when the voting clock runs out, the computer casts a ballot for anyone who has not voted.</p>
           <p class="small muted" style="margin:10px 0 0" id="settings-note">Only the host can change settings.</p>
         </div>
         <div class="row spread">
@@ -1721,7 +1775,7 @@ table.roles td:last-child{text-align:right;color:var(--gold)}
       <li><b>Night</b> — Mafia, Doctor and Detective secretly make their choices on their own devices. Everyone else waits for dawn.</li>
       <li><b>Dawn</b> — The narrator announces who (if anyone) died.</li>
       <li><b>Day</b> — Everyone discusses. Who seems suspicious? Who is lying?</li>
-      <li><b>Vote</b> — Each player secretly votes to eliminate someone, or skips. Most votes is eliminated (ties and skips mean nobody is eliminated). Their role is revealed.</li>
+      <li><b>Vote</b> — Voting is mandatory and on a clock (60 seconds by default). Each player secretly votes to eliminate someone, or skips; anyone who runs out of time has a ballot cast for them by the computer. Most votes is eliminated (ties and skips mean nobody is eliminated). Their role is revealed.</li>
     </ol>
     <h3>TIPS</h3>
     <ul>
@@ -1729,7 +1783,7 @@ table.roles td:last-child{text-align:right;color:var(--gold)}
       <li>Detective: be careful when you share what you know — the Mafia are listening.</li>
       <li>Mafia: vote with the crowd, and never defend your partner too hard.</li>
       <li>Playing in the same room? Choose <b>In person</b> in the lobby, then either <b>Human narrator</b> (the host reads the script aloud) or <b>Host device</b> (only the host's phone speaks). Playing <b>Online</b>, each player picks Voice or Text on their own device.</li>
-      <li>The default pace is <b>Untimed</b>: nothing moves until everyone has pressed Continue or Ready, and the host can always move things along. Choose Fast, Normal or Relaxed in the lobby if you prefer a countdown.</li>
+      <li>The default pace is <b>Untimed</b>: nothing moves until everyone has pressed Continue or Ready, and the host can always move things along. Choose Fast, Normal or Relaxed in the lobby if you prefer a countdown. Voting is always timed — set the voting clock in the lobby.</li>
     </ul>
     <p class="small">Auto deal: 1 Mafia with 6–7 players, 2 Mafia with 8–10, plus 1 Doctor and 1 Detective; everyone else is a Citizen. The host can force 1, 2 or 3 Mafia. The Doctor may protect themself, but not two nights in a row.</p>
   </div>
@@ -1806,7 +1860,7 @@ function renderLobby(){
   $('#lobby-code').textContent=S.room;
   $('#invite-link').value=location.origin+'/?room='+S.room;
   var host=S.you.is_host, st=S.settings;
-  ['mode','narration','speed','reveal_votes','mafia_count'].forEach(function(k){var el=$('#set-'+k);el.disabled=!host;el.value=String(st[k]);});
+  ['mode','narration','speed','reveal_votes','mafia_count','vote_time'].forEach(function(k){var el=$('#set-'+k);el.disabled=!host;el.value=String(st[k]);});
   $('#narration-wrap').style.display=(st.mode==='inperson')?'':'none';
   $('#settings-note').textContent=(st.mode==='inperson')?(st.narration==='human'?'In person: the host reads the narrator script aloud; phones stay silent.':'In person: only the host\'s device speaks the narration; other phones stay silent.'):'Online: each player picks Voice or Text narration on their own device during the game.';
   $('#lobby-players').innerHTML=S.players.map(function(p){
@@ -1928,7 +1982,7 @@ function renderAction(){
     h='<h3>SECRET BALLOT</h3>';
     if(!me.alive)h+='<div class="big">👻 The dead do not vote.</div>';
     else if(me.voted!=null)h+='<div class="big">🗳️ Your ballot is cast'+(me.voted==='skip'?' (skip)':' for <b>'+esc(nameOf(me.voted))+'</b>')+'. Waiting for the others… ('+S.votes_cast+' / '+S.alive_count+' voted)</div>';
-    else h+='<div class="big">Tap a player above to accuse them, or skip.</div><div class="btns"><button class="gold" id="btn-confirm" '+(selected?'':'disabled')+'>'+(selName?'Vote to eliminate '+selName:'Select a player')+'</button><button class="ghost" id="btn-skip">Skip (no vote)</button></div><p class="small muted">Nobody sees your ballot until voting ends'+(S.settings.reveal_votes?'.':' — and ballots stay secret in this room.')+'</p>';
+    else h+='<div class="big">⏱️ Voting is mandatory. Tap a player above to accuse them, or skip — if the clock runs out, the computer votes for you.</div><div class="btns"><button class="gold" id="btn-confirm" '+(selected?'':'disabled')+'>'+(selName?'Vote to eliminate '+selName:'Select a player')+'</button><button class="ghost" id="btn-skip">Skip (no vote)</button></div><p class="small muted">Nobody sees your ballot until voting ends'+(S.settings.reveal_votes?'.':' — and ballots stay secret in this room.')+'</p>';
     if(me.role==='detective')h+=detFindings();
   }else if(S.phase==='dusk'){
     h='<h3>DUSK</h3><div class="big">The verdict is in. Night falls when everyone has pressed Continue.</div>'+ackButtons('Continue to night');
@@ -1937,7 +1991,7 @@ function renderAction(){
   }
   if(S.phase==='night'||S.phase==='vote'){
     if(S.pending_count>0){
-      h+='<p class="small muted">Waiting for '+S.pending_count+' player'+(S.pending_count===1?'':'s')+(S.phase==='vote'&&S.pending_names.length?' ('+esc(S.pending_names.join(', '))+')':'')+'… the game will not move on without them.</p>';
+      h+='<p class="small muted">Waiting for '+S.pending_count+' player'+(S.pending_count===1?'':'s')+(S.phase==='vote'&&S.pending_names.length?' ('+esc(S.pending_names.join(', '))+')':'')+(S.phase==='vote'?'… when the clock runs out the computer votes for them.':'… the game will not move on without them.')+'</p>';
       if(me.is_host&&S.can_skip)h+='<div class="btns"><button class="ghost" id="btn-callvote">Skip absent players</button></div>';
     }
   }
